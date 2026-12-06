@@ -1,0 +1,415 @@
+"""Mini-fonctions utilitaires pour le TP d'apprentissage supervisé sur données textuelles."""
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+
+# ---------------------------------------------------------------------------
+# Chargement des données
+# ---------------------------------------------------------------------------
+
+# load_csv : lit le fichier CSV (séparateur ";", encodage latin-1) dans un DataFrame.
+def load_csv(path, sep=";", encoding="latin-1"):
+    """Charge un fichier CSV avec pandas (le fichier Yelp n'est pas en UTF-8)."""
+    return pd.read_csv(path, sep=sep, encoding=encoding)
+
+
+# ---------------------------------------------------------------------------
+# Analyse générale du jeu de données
+# ---------------------------------------------------------------------------
+
+# dataset_overview : résume le jeu de données (taille, types, valeurs manquantes, doublons).
+def dataset_overview(df):
+    """Résumé du jeu de données : dimensions, types, valeurs manquantes, doublons."""
+    return {
+        "n_lignes": df.shape[0],
+        "n_colonnes": df.shape[1],
+        "types": df.dtypes.to_dict(),
+        "valeurs_manquantes": df.isna().sum().to_dict(),
+        "doublons": int(df.duplicated().sum()),
+    }
+
+
+# remove_duplicates_and_na : supprime les lignes en double et celles avec des valeurs manquantes.
+def remove_duplicates_and_na(df):
+    """Supprime les lignes dupliquées et les lignes incomplètes."""
+    return df.drop_duplicates().dropna().reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# Analyse de la target
+# ---------------------------------------------------------------------------
+
+# target_distribution : nombre et pourcentage d'avis pour chaque note.
+def target_distribution(df, target):
+    """Effectifs et proportions (%) de chaque valeur de la target."""
+    counts = df[target].value_counts().sort_index()
+    return pd.DataFrame({
+        "effectif": counts,
+        "proportion_%": (100 * counts / counts.sum()).round(2),
+    })
+
+
+# imbalance_ratio : classe la plus fréquente / classe la plus rare (1 = équilibré).
+def imbalance_ratio(df, target):
+    """Rapport entre la classe majoritaire et la classe minoritaire."""
+    counts = df[target].value_counts()
+    return counts.max() / counts.min()
+
+
+# plot_target_distribution : diagramme en barres du nombre d'avis par note.
+def plot_target_distribution(df, target, ax=None):
+    """Diagramme en barres de la distribution de la target."""
+    if ax is None:
+        _, ax = plt.subplots(figsize=(7, 4))
+    counts = df[target].value_counts().sort_index()
+    bars = ax.bar(counts.index.astype(str), counts.values, color="steelblue")
+    ax.bar_label(bars, labels=[f"{100 * v / counts.sum():.1f}%" for v in counts.values])
+    ax.set_xlabel(target)
+    ax.set_ylabel("Nombre de commentaires")
+    ax.set_title(f"Distribution de la target « {target} »")
+    return ax
+
+
+# ---------------------------------------------------------------------------
+# Analyse du texte
+# ---------------------------------------------------------------------------
+
+# add_text_length : ajoute une colonne avec le nombre de mots de chaque avis.
+def add_text_length(df, text_col, new_col="n_mots"):
+    """Ajoute une colonne contenant le nombre de mots de chaque texte."""
+    df = df.copy()
+    df[new_col] = df[text_col].str.split().str.len()
+    return df
+
+
+# length_stats_by_target : statistiques de longueur des avis pour chaque note.
+def length_stats_by_target(df, target, length_col="n_mots"):
+    """Statistiques descriptives de la longueur des textes par valeur de la target."""
+    return df.groupby(target)[length_col].describe().round(1)
+
+
+# plot_length_by_target : boxplot de la longueur des avis selon la note.
+def plot_length_by_target(df, target, length_col="n_mots", ax=None):
+    """Boxplot de la longueur des textes selon la target (sans valeurs extrêmes)."""
+    if ax is None:
+        _, ax = plt.subplots(figsize=(7, 4))
+    classes = sorted(df[target].unique())
+    data = [df.loc[df[target] == c, length_col] for c in classes]
+    ax.boxplot(data, showfliers=False)
+    ax.set_xticks(range(1, len(classes) + 1), [str(c) for c in classes])
+    ax.set_xlabel(target)
+    ax.set_ylabel("Nombre de mots")
+    ax.set_title("Longueur des commentaires selon la note")
+    return ax
+
+
+# show_examples : affiche quelques avis au hasard pour chaque note.
+def show_examples(df, target, text_col, n=1, max_chars=300, random_state=0):
+    """Affiche n exemples de texte (tronqués) pour chaque valeur de la target."""
+    for value, group in df.groupby(target):
+        for text in group[text_col].sample(n, random_state=random_state):
+            print(f"[{target}={value}] {text[:max_chars]}...\n")
+
+
+# ---------------------------------------------------------------------------
+# Modélisation du problème
+# ---------------------------------------------------------------------------
+
+# get_X_y : sépare les textes (X, entrée) et les notes (y, à prédire).
+def get_X_y(df, text_col, target):
+    """Sépare les variables explicatives (texte) et la target."""
+    return df[text_col].values, df[target].values
+
+
+# problem_type : indique si c'est une classification (binaire / multi-classes) ou une régression.
+def problem_type(y, max_classes=20):
+    """Détermine le type de problème supervisé à partir de la target."""
+    n_unique = len(np.unique(y))
+    is_integer = np.issubdtype(np.asarray(y).dtype, np.integer)
+    if is_integer and n_unique == 2:
+        return "classification binaire"
+    if is_integer and n_unique <= max_classes:
+        return f"classification multi-classes ({n_unique} classes)"
+    return "régression"
+
+
+# ---------------------------------------------------------------------------
+# Prétraitement du texte
+# ---------------------------------------------------------------------------
+
+import re
+import nltk
+from nltk.corpus import stopwords, wordnet
+from nltk.stem import WordNetLemmatizer
+
+# Mots de négation à garder : "not good" et "good" n'ont pas le même sens.
+NEGATIONS = {"no", "not", "nor", "never"}
+
+# get_stop_words : liste des stop words anglais de NLTK, sans les négations.
+def get_stop_words(keep=NEGATIONS):
+    """Stop words anglais NLTK privés des mots de négation."""
+    return set(stopwords.words("english")) - set(keep)
+
+
+# to_lowercase : met tout le texte en minuscules.
+def to_lowercase(text):
+    """Transforme le texte en minuscules."""
+    return text.lower()
+
+
+# expand_negations : remplace "n't" par " not" (ex. "didn't" -> "did not") avant de retirer la ponctuation.
+def expand_negations(text):
+    """Remplace la contraction n't par ' not'."""
+    return re.sub(r"n['’]t\b", " not", text)
+
+
+# remove_punctuation : remplace tout ce qui n'est pas une lettre (ponctuation, chiffres, symboles) par un espace.
+def remove_punctuation(text):
+    """Ne garde que les lettres a-z et les espaces."""
+    return re.sub(r"[^a-z\s]", " ", text)
+
+
+# tokenize : découpe le texte en liste de mots.
+def tokenize(text):
+    """Découpe le texte en tokens avec NLTK."""
+    return nltk.word_tokenize(text)
+
+
+# remove_stop_words : retire les stop words et les mots d'une seule lettre.
+def remove_stop_words(tokens, stop_words):
+    """Supprime les stop words et les tokens trop courts."""
+    return [t for t in tokens if t not in stop_words and len(t) > 1]
+
+
+# to_wordnet_pos : convertit l'étiquette grammaticale NLTK (NN, VB, JJ, RB...) au format attendu par le lemmatiseur.
+def to_wordnet_pos(tag):
+    """Étiquette NLTK -> catégorie WordNet (nom par défaut)."""
+    mapping = {"J": wordnet.ADJ, "V": wordnet.VERB, "R": wordnet.ADV}
+    return mapping.get(tag[0], wordnet.NOUN)
+
+
+# lemmatize : ramène chaque mot à sa forme de base selon sa classe grammaticale (ex. "loved" -> "love", "pizzas" -> "pizza").
+def lemmatize(tokens, lemmatizer=WordNetLemmatizer()):
+    """Lemmatisation de chaque token en tenant compte de sa classe grammaticale."""
+    return [lemmatizer.lemmatize(word, to_wordnet_pos(tag)) for word, tag in nltk.pos_tag(tokens)]
+
+
+# preprocess_text : enchaîne toutes les étapes sur un texte et renvoie le texte nettoyé (mots séparés par des espaces).
+def preprocess_text(text, stop_words):
+    """Pipeline complet de prétraitement d'un texte."""
+    text = remove_punctuation(expand_negations(to_lowercase(text)))
+    tokens = remove_stop_words(tokenize(text), stop_words)
+    return " ".join(lemmatize(tokens))
+
+
+# show_preprocessing_steps : affiche le résultat de chaque étape sur un texte, pour comprendre l'effet de chacune.
+def show_preprocessing_steps(text, stop_words):
+    """Affiche le texte après chaque étape du prétraitement."""
+    steps = {"original": text}
+    steps["minuscules"] = to_lowercase(steps["original"])
+    steps["négations"] = expand_negations(steps["minuscules"])
+    steps["sans ponctuation"] = remove_punctuation(steps["négations"])
+    steps["tokens"] = tokenize(steps["sans ponctuation"])
+    steps["sans stop words"] = remove_stop_words(steps["tokens"], stop_words)
+    steps["lemmatisé"] = lemmatize(steps["sans stop words"])
+    for name, value in steps.items():
+        print(f"{name:>17} : {value}")
+
+
+# preprocess_corpus : applique preprocess_text à tous les textes d'une colonne.
+def preprocess_corpus(texts, stop_words):
+    """Prétraite une série de textes."""
+    return texts.apply(lambda t: preprocess_text(t, stop_words))
+
+
+# load_or_preprocess : prétraite le corpus une seule fois puis le sauvegarde en CSV (le calcul prend plusieurs minutes).
+def load_or_preprocess(df, text_col, path, stop_words, new_col="clean_text"):
+    """Charge le corpus prétraité depuis path s'il existe, sinon le calcule et le sauvegarde."""
+    import os
+    if os.path.exists(path):
+        return pd.read_csv(path, keep_default_na=False)
+    df = df.copy()
+    df[new_col] = preprocess_corpus(df[text_col], stop_words)
+    df.to_csv(path, index=False)
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Séparation apprentissage / test
+# ---------------------------------------------------------------------------
+
+from sklearn.model_selection import train_test_split
+
+# split_train_test : coupe le DataFrame en train (pour apprendre) et test (pour évaluer), en gardant les mêmes proportions de notes (stratify).
+def split_train_test(df, target, test_size=0.2, random_state=42):
+    """Séparation stratifiée du DataFrame en jeu d'apprentissage et jeu de test."""
+    return train_test_split(df, test_size=test_size, stratify=df[target], random_state=random_state)
+
+
+# compare_distributions : compare côte à côte les proportions (%) de chaque note dans le train et le test.
+def compare_distributions(df_train, df_test, target):
+    """Proportions de la target dans le train et le test."""
+    return pd.DataFrame({
+        "train_%": (100 * df_train[target].value_counts(normalize=True)).round(2),
+        "test_%": (100 * df_test[target].value_counts(normalize=True)).round(2),
+    }).sort_index()
+
+
+# ---------------------------------------------------------------------------
+# Comparaison de modèles
+# ---------------------------------------------------------------------------
+
+import time
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.neural_network import MLPClassifier
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.metrics import f1_score
+
+# get_models : crée les 3 modèles à comparer (forêt aléatoire, réseau de neurones à 2 couches cachées, KNN avec distance cosinus).
+def get_models(random_state=42):
+    """Dictionnaire {nom: modèle} des modèles à comparer."""
+    return {
+        "Forêt aléatoire": RandomForestClassifier(n_estimators=100, class_weight="balanced",
+                                                  n_jobs=-1, random_state=random_state),
+        "Réseau de neurones": MLPClassifier(hidden_layer_sizes=(64, 32), early_stopping=True,
+                                            max_iter=50, random_state=random_state),
+        "KNN": KNeighborsClassifier(n_neighbors=15, metric="cosine", algorithm="brute", n_jobs=-1),
+    }
+
+
+# evaluate_model : entraîne un modèle sur le train, prédit le test, et renvoie le F1 macro et le temps de calcul.
+def evaluate_model(model, X_train, y_train, X_test, y_test):
+    """Entraînement + score F1 macro sur le test."""
+    start = time.time()
+    model.fit(X_train, y_train)
+    y_pred = model.predict(X_test)
+    return f1_score(y_test, y_pred, average="macro"), time.time() - start
+
+
+# run_models : évalue chaque modèle et renvoie un tableau comparatif (F1 macro, temps), trié du meilleur au moins bon.
+def run_models(models, X_train, y_train, X_test, y_test):
+    """Compare plusieurs modèles sur les mêmes données avec le F1 macro."""
+    results = []
+    for name, model in models.items():
+        score, duration = evaluate_model(model, X_train, y_train, X_test, y_test)
+        print(f"{name:<20} F1 macro = {score:.4f}  ({duration:.0f} s)")
+        results.append({"modèle": name, "f1_macro": round(score, 4), "temps_s": round(duration, 1)})
+    return pd.DataFrame(results).set_index("modèle").sort_values("f1_macro", ascending=False)
+
+
+# ---------------------------------------------------------------------------
+# Vectorisation : bag-of-words
+# ---------------------------------------------------------------------------
+
+from sklearn.feature_extraction.text import CountVectorizer
+
+# get_bow_vectorizer : crée un bag-of-words qui compte les mots de chaque texte (on garde les max_features mots les plus fréquents, présents dans au moins min_df textes).
+def get_bow_vectorizer(max_features=5000, min_df=5, ngram_range=(1, 1)):
+    """Vectoriseur bag-of-words (comptage des mots)."""
+    return CountVectorizer(max_features=max_features, min_df=min_df, ngram_range=ngram_range)
+
+
+# vectorize : apprend le vocabulaire sur le train uniquement (fit_transform), puis transforme le test avec ce même vocabulaire (transform).
+def vectorize(vectorizer, train_texts, test_texts):
+    """Vectorise le train et le test (vocabulaire appris sur le train)."""
+    return vectorizer.fit_transform(train_texts), vectorizer.transform(test_texts)
+
+
+# show_bow_example : affiche les mots comptés (et leur nombre) pour un texte, pour comprendre ce que voit le modèle.
+def show_bow_example(vectorizer, text):
+    """Affiche le vecteur bag-of-words d'un texte sous forme {mot: compte}."""
+    vector = vectorizer.transform([text])
+    words = vectorizer.get_feature_names_out()
+    return {words[i]: round(float(c), 3) for i, c in zip(vector.indices, vector.data)}
+
+
+# ---------------------------------------------------------------------------
+# Vectorisation : TF-IDF
+# ---------------------------------------------------------------------------
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+# get_tfidf_vectorizer : comme le bag-of-words, mais chaque mot est pondéré : fréquent dans l'avis (TF) et rare dans le corpus (IDF) = poids fort.
+def get_tfidf_vectorizer(max_features=5000, min_df=5, ngram_range=(1, 1)):
+    """Vectoriseur TF-IDF."""
+    return TfidfVectorizer(max_features=max_features, min_df=min_df, ngram_range=ngram_range)
+
+
+# show_idf : affiche les n mots avec le plus petit IDF (présents partout) et les n avec le plus grand IDF (rares).
+def show_idf(vectorizer, n=10):
+    """Mots les plus communs et les plus rares selon l'IDF."""
+    idf = pd.Series(vectorizer.idf_, index=vectorizer.get_feature_names_out()).sort_values()
+    return pd.DataFrame({"mots communs (IDF faible)": idf.index[:n], "IDF faible": idf.values[:n].round(2),
+                         "mots rares (IDF fort)": idf.index[-n:], "IDF fort": idf.values[-n:].round(2)})
+
+
+# compare_results : met côte à côte les F1 macro de plusieurs vectorisations (un tableau de run_models par vectorisation).
+def compare_results(results_dict):
+    """Tableau des F1 macro : une colonne par vectorisation, une ligne par modèle."""
+    return pd.DataFrame({name: res["f1_macro"] for name, res in results_dict.items()})
+
+
+# ---------------------------------------------------------------------------
+# Sélection de mots-clés (sélection de variables)
+# ---------------------------------------------------------------------------
+
+from sklearn.feature_selection import SelectKBest, chi2
+
+# select_keywords : garde les k mots les plus liés à la note selon le test du chi2 (appris sur le train, appliqué au test).
+def select_keywords(X_train, y_train, X_test, k):
+    """Sélection des k meilleures variables par le chi2."""
+    selector = SelectKBest(chi2, k=k)
+    return selector, selector.fit_transform(X_train, y_train), selector.transform(X_test)
+
+
+# top_keywords : renvoie les n mots avec le score chi2 le plus élevé (les plus utiles pour prédire la note).
+def top_keywords(selector, vectorizer, n=30):
+    """Les n mots-clés les plus discriminants selon le chi2."""
+    scores = pd.Series(selector.scores_, index=vectorizer.get_feature_names_out())
+    return scores.sort_values(ascending=False).head(n).round(1)
+
+
+# keyword_class_profile : pour chaque mot-clé, poids TF-IDF moyen dans chaque note (montre vers quelle note pointe le mot).
+def keyword_class_profile(X, y, vectorizer, words):
+    """Poids moyen de chaque mot (lignes) pour chaque note (colonnes)."""
+    names = list(vectorizer.get_feature_names_out())
+    idx = [names.index(w) for w in words]
+    y = np.asarray(y)
+    return pd.DataFrame({c: np.asarray(X[y == c][:, idx].mean(axis=0)).ravel() for c in np.unique(y)},
+                        index=words).round(3)
+
+
+# run_models_for_k : lance run_models pour plusieurs nombres de mots-clés k et renvoie un tableau F1 macro (une colonne par k).
+def run_models_for_k(X_train, y_train, X_test, y_test, ks):
+    """Compare les modèles pour différents nombres de mots-clés sélectionnés."""
+    results = {}
+    for k in ks:
+        print(f"--- k = {k} mots-clés ---")
+        _, X_tr, X_te = select_keywords(X_train, y_train, X_test, k)
+        results[f"k={k}"] = run_models(get_models(), X_tr, y_train, X_te, y_test)
+    return compare_results(results)
+
+
+# ---------------------------------------------------------------------------
+# Réduction de dimension : SVD (LSA)
+# ---------------------------------------------------------------------------
+
+from sklearn.decomposition import TruncatedSVD
+
+# reduce_with_svd : résume les milliers de colonnes (mots) en n_components "concepts" (appris sur le train, appliqué au test).
+def reduce_with_svd(X_train, X_test, n_components=100, random_state=42):
+    """TruncatedSVD : projection des documents dans l'espace des concepts."""
+    svd = TruncatedSVD(n_components=n_components, random_state=random_state)
+    return svd, svd.fit_transform(X_train), svd.transform(X_test)
+
+
+# print_top_words : affiche les n_top_words mots les plus importants de chaque concept (fonction fournie dans l'énoncé).
+def print_top_words(model, feature_names, n_top_words, n_concepts=None):
+    """Mots les plus pertinents de chaque concept."""
+    for topic_idx, topic in enumerate(model.components_[:n_concepts]):
+        message = "Concept #%d: " % topic_idx
+        message += " ".join([feature_names[i] for i in topic.argsort()[:-n_top_words - 1:-1]])
+        print(message)
+    print()

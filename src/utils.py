@@ -123,16 +123,16 @@ def get_X_y(df, text_col, target):
     return df[text_col].values, df[target].values
 
 
-# problem_type : indique si c'est une classification (binaire / multi-classes) ou une régression.
-def problem_type(y, max_classes=20):
-    """Détermine le type de problème supervisé à partir de la target."""
-    n_unique = len(np.unique(y))
-    is_integer = np.issubdtype(np.asarray(y).dtype, np.integer)
-    if is_integer and n_unique == 2:
-        return "classification binaire"
-    if is_integer and n_unique <= max_classes:
-        return f"classification multi-classes ({n_unique} classes)"
-    return "régression"
+# target_summary : statistiques de la target vue comme une variable numérique (moyenne, médiane, écart-type...).
+def target_summary(y):
+    """Statistiques descriptives de la target numérique."""
+    return pd.Series(y).describe().round(3)
+
+
+# round_stars : transforme une prédiction réelle en note entière entre 1 et 5 (ex. 3.7 -> 4).
+def round_stars(y_pred, low=1, high=5):
+    """Arrondi des prédictions à la note entière la plus proche, bornée entre low et high."""
+    return np.clip(np.rint(y_pred), low, high).astype(int)
 
 
 # ---------------------------------------------------------------------------
@@ -262,41 +262,47 @@ def compare_distributions(df_train, df_test, target):
 # ---------------------------------------------------------------------------
 
 import time
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.neural_network import MLPClassifier
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.metrics import f1_score
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.neural_network import MLPRegressor
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.metrics import mean_absolute_error
 
-# get_models : crée les 3 modèles à comparer (forêt aléatoire, réseau de neurones à 2 couches cachées, KNN avec distance cosinus).
+# get_models : crée les 3 modèles de régression à comparer (forêt aléatoire, réseau de neurones à 2 couches cachées, KNN avec distance cosinus).
 def get_models(random_state=42):
-    """Dictionnaire {nom: modèle} des modèles à comparer."""
+    """Dictionnaire {nom: modèle} des modèles de régression à comparer."""
     return {
-        "Forêt aléatoire": RandomForestClassifier(n_estimators=100, class_weight="balanced",
-                                                  n_jobs=-1, random_state=random_state),
-        "Réseau de neurones": MLPClassifier(hidden_layer_sizes=(64, 32), early_stopping=True,
-                                            max_iter=50, random_state=random_state),
-        "KNN": KNeighborsClassifier(n_neighbors=15, metric="cosine", algorithm="brute", n_jobs=-1),
+        "Forêt aléatoire": RandomForestRegressor(n_estimators=100, max_features="sqrt",
+                                                 n_jobs=-1, random_state=random_state),
+        "Réseau de neurones": MLPRegressor(hidden_layer_sizes=(64, 32), early_stopping=True,
+                                           max_iter=50, random_state=random_state),
+        "KNN": KNeighborsRegressor(n_neighbors=15, metric="cosine", algorithm="brute", n_jobs=-1),
     }
 
 
-# evaluate_model : entraîne un modèle sur le train, prédit le test, et renvoie le F1 macro et le temps de calcul.
+# baseline_mae : MAE d'un modèle "naïf" qui prédit toujours la médiane du train (le score à battre).
+def baseline_mae(y_train, y_test):
+    """MAE obtenue en prédisant toujours la médiane du train."""
+    return mean_absolute_error(y_test, np.full(len(y_test), np.median(y_train)))
+
+
+# evaluate_model : entraîne un modèle sur le train, prédit le test (prédictions bornées entre 1 et 5), et renvoie la MAE et le temps de calcul.
 def evaluate_model(model, X_train, y_train, X_test, y_test):
-    """Entraînement + score F1 macro sur le test."""
+    """Entraînement + MAE sur le test."""
     start = time.time()
     model.fit(X_train, y_train)
-    y_pred = model.predict(X_test)
-    return f1_score(y_test, y_pred, average="macro"), time.time() - start
+    y_pred = np.clip(model.predict(X_test), 1, 5)
+    return mean_absolute_error(y_test, y_pred), time.time() - start
 
 
-# run_models : évalue chaque modèle et renvoie un tableau comparatif (F1 macro, temps), trié du meilleur au moins bon.
+# run_models : évalue chaque modèle et renvoie un tableau comparatif (MAE, temps), trié du meilleur (MAE la plus faible) au moins bon.
 def run_models(models, X_train, y_train, X_test, y_test):
-    """Compare plusieurs modèles sur les mêmes données avec le F1 macro."""
+    """Compare plusieurs modèles de régression sur les mêmes données avec la MAE."""
     results = []
     for name, model in models.items():
         score, duration = evaluate_model(model, X_train, y_train, X_test, y_test)
-        print(f"{name:<20} F1 macro = {score:.4f}  ({duration:.0f} s)")
-        results.append({"modèle": name, "f1_macro": round(score, 4), "temps_s": round(duration, 1)})
-    return pd.DataFrame(results).set_index("modèle").sort_values("f1_macro", ascending=False)
+        print(f"{name:<20} MAE = {score:.4f}  ({duration:.0f} s)")
+        results.append({"modèle": name, "mae": round(score, 4), "temps_s": round(duration, 1)})
+    return pd.DataFrame(results).set_index("modèle").sort_values("mae")
 
 
 # ---------------------------------------------------------------------------
@@ -345,30 +351,31 @@ def show_idf(vectorizer, n=10):
                          "mots rares (IDF fort)": idf.index[-n:], "IDF fort": idf.values[-n:].round(2)})
 
 
-# compare_results : met côte à côte les F1 macro de plusieurs vectorisations (un tableau de run_models par vectorisation).
+# compare_results : met côte à côte les MAE de plusieurs vectorisations (un tableau de run_models par vectorisation).
 def compare_results(results_dict):
-    """Tableau des F1 macro : une colonne par vectorisation, une ligne par modèle."""
-    return pd.DataFrame({name: res["f1_macro"] for name, res in results_dict.items()})
+    """Tableau des MAE : une colonne par vectorisation, une ligne par modèle."""
+    return pd.DataFrame({name: res["mae"] for name, res in results_dict.items()})
 
 
 # ---------------------------------------------------------------------------
 # Sélection de mots-clés (sélection de variables)
 # ---------------------------------------------------------------------------
 
-from sklearn.feature_selection import SelectKBest, chi2
+from sklearn.feature_selection import SelectKBest, f_regression, r_regression
 
-# select_keywords : garde les k mots les plus liés à la note selon le test du chi2 (appris sur le train, appliqué au test).
+# select_keywords : garde les k mots les plus corrélés à la note (test F de régression, appris sur le train, appliqué au test).
 def select_keywords(X_train, y_train, X_test, k):
-    """Sélection des k meilleures variables par le chi2."""
-    selector = SelectKBest(chi2, k=k)
+    """Sélection des k meilleures variables par le test F de régression."""
+    selector = SelectKBest(f_regression, k=k)
     return selector, selector.fit_transform(X_train, y_train), selector.transform(X_test)
 
 
-# top_keywords : renvoie les n mots avec le score chi2 le plus élevé (les plus utiles pour prédire la note).
-def top_keywords(selector, vectorizer, n=30):
-    """Les n mots-clés les plus discriminants selon le chi2."""
-    scores = pd.Series(selector.scores_, index=vectorizer.get_feature_names_out())
-    return scores.sort_values(ascending=False).head(n).round(1)
+# top_keywords : renvoie les n mots au score F le plus élevé, avec leur corrélation à la note (> 0 : bonne note, < 0 : mauvaise note).
+def top_keywords(selector, vectorizer, X, y, n=30):
+    """Les n mots-clés les plus liés à la note, avec le signe de leur corrélation."""
+    names = vectorizer.get_feature_names_out()
+    table = pd.DataFrame({"score F": selector.scores_, "corrélation": r_regression(X, y)}, index=names)
+    return table.sort_values("score F", ascending=False).head(n).round(3)
 
 
 # keyword_class_profile : pour chaque mot-clé, poids TF-IDF moyen dans chaque note (montre vers quelle note pointe le mot).
@@ -381,7 +388,7 @@ def keyword_class_profile(X, y, vectorizer, words):
                         index=words).round(3)
 
 
-# run_models_for_k : lance run_models pour plusieurs nombres de mots-clés k et renvoie un tableau F1 macro (une colonne par k).
+# run_models_for_k : lance run_models pour plusieurs nombres de mots-clés k et renvoie un tableau des MAE (une colonne par k).
 def run_models_for_k(X_train, y_train, X_test, y_test, ks):
     """Compare les modèles pour différents nombres de mots-clés sélectionnés."""
     results = {}
@@ -413,3 +420,104 @@ def print_top_words(model, feature_names, n_top_words, n_concepts=None):
         message += " ".join([feature_names[i] for i in topic.argsort()[:-n_top_words - 1:-1]])
         print(message)
     print()
+
+
+# ---------------------------------------------------------------------------
+# Word2Vec : apprentissage et évaluation du plongement lexical
+# ---------------------------------------------------------------------------
+
+import os
+from sklearn.decomposition import PCA
+
+# to_token_lists : transforme chaque texte nettoyé en liste de mots (format attendu par Word2Vec).
+def to_token_lists(texts):
+    """Liste de listes de mots à partir de textes déjà prétraités."""
+    return [t.split() for t in texts]
+
+
+# train_word2vec : apprend un Word2Vec (chaque mot -> vecteur de vector_size nombres) à partir des mots voisins dans une fenêtre de window mots.
+def train_word2vec(sentences, vector_size=100, window=5, min_count=5, sg=1, epochs=10, seed=42):
+    """Entraîne un modèle Word2Vec (sg=1 : skip-gram, sg=0 : CBOW)."""
+    from gensim.models import Word2Vec
+    return Word2Vec(sentences, vector_size=vector_size, window=window, min_count=min_count,
+                    sg=sg, epochs=epochs, seed=seed, workers=4)
+
+
+# load_or_train_word2vec : entraîne le Word2Vec une seule fois puis le sauvegarde (rechargé directement les fois suivantes).
+def load_or_train_word2vec(sentences, path, **params):
+    """Charge le modèle Word2Vec depuis path s'il existe, sinon l'entraîne et le sauvegarde."""
+    from gensim.models import Word2Vec
+    if os.path.exists(path):
+        return Word2Vec.load(path)
+    model = train_word2vec(sentences, **params)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    model.save(path)
+    return model
+
+
+# similar_words_table : pour chaque mot, ses topn voisins les plus proches dans l'espace Word2Vec (une colonne par mot).
+def similar_words_table(wv, words, topn=8):
+    """Tableau des mots les plus similaires (similarité cosinus) pour chaque mot."""
+    return pd.DataFrame({w: [f"{m} ({s:.2f})" for m, s in wv.most_similar(w, topn=topn)] for w in words})
+
+
+# similarity_pairs : similarité cosinus entre des paires de mots (1 = même sens/contexte, 0 = aucun lien).
+def similarity_pairs(wv, pairs):
+    """Similarité cosinus pour une liste de paires de mots."""
+    return pd.DataFrame([(a, b, round(float(wv.similarity(a, b)), 3)) for a, b in pairs],
+                        columns=["mot 1", "mot 2", "similarité"])
+
+
+# analogy : résout "a est à b ce que c est à ?" avec le calcul vectoriel b - a + c.
+def analogy(wv, a, b, c, topn=3):
+    """Analogie a:b :: c:? par arithmétique de vecteurs."""
+    return [(m, round(s, 2)) for m, s in wv.most_similar(positive=[b, c], negative=[a], topn=topn)]
+
+
+# plot_words_2d : projette les vecteurs de groupes de mots en 2D (ACP) et les affiche, une couleur par groupe.
+def plot_words_2d(wv, groups, ax=None):
+    """Nuage de points 2D des mots (dictionnaire {nom du groupe: liste de mots})."""
+    if ax is None:
+        _, ax = plt.subplots(figsize=(9, 7))
+    words = [w for ws in groups.values() for w in ws]
+    coords = PCA(n_components=2).fit_transform(wv[words])
+    i = 0
+    for name, ws in groups.items():
+        pts = coords[i:i + len(ws)]
+        ax.scatter(pts[:, 0], pts[:, 1], label=name, s=40)
+        for (x, y), w in zip(pts, ws):
+            ax.annotate(w, (x, y), xytext=(4, 3), textcoords="offset points", fontsize=9)
+        i += len(ws)
+    ax.legend()
+    ax.set_title("Projection ACP des vecteurs Word2Vec")
+    return ax
+
+
+# ---------------------------------------------------------------------------
+# Vectorisation des avis avec Word2Vec
+# ---------------------------------------------------------------------------
+
+# word2vec_mean : vecteur d'un avis = moyenne des vecteurs de ses mots (mots inconnus ignorés, vecteur nul si aucun mot connu). Inspirée de word2vec_generator de l'énoncé.
+def word2vec_mean(token_lists, wv):
+    """Moyenne des vecteurs Word2Vec des mots de chaque texte."""
+    X = np.zeros((len(token_lists), wv.vector_size))
+    for i, tokens in enumerate(token_lists):
+        known = [w for w in tokens if w in wv.key_to_index]
+        if known:
+            X[i] = wv[known].mean(axis=0)
+    return X
+
+
+# word2vec_tfidf : vecteur d'un avis = moyenne des vecteurs de ses mots pondérée par leur poids TF-IDF dans l'avis (TF-IDF appris sur le train).
+def word2vec_tfidf(train_texts, test_texts, wv):
+    """Moyenne pondérée TF-IDF des vecteurs Word2Vec (train et test)."""
+    tfidf = TfidfVectorizer(vocabulary=wv.index_to_key, token_pattern=r"\S+")
+    T_train, T_test = tfidf.fit_transform(train_texts), tfidf.transform(test_texts)
+    E = wv[wv.index_to_key]  # une ligne par mot du vocabulaire
+
+    def weighted_mean(T):
+        sums = np.asarray(T.sum(axis=1)).ravel()
+        sums[sums == 0] = 1
+        return (T @ E) / sums[:, None]
+
+    return weighted_mean(T_train), weighted_mean(T_test)

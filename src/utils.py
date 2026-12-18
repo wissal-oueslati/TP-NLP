@@ -511,9 +511,11 @@ def word2vec_mean(token_lists, wv):
 # word2vec_tfidf : vecteur d'un avis = moyenne des vecteurs de ses mots pondérée par leur poids TF-IDF dans l'avis (TF-IDF appris sur le train).
 def word2vec_tfidf(train_texts, test_texts, wv):
     """Moyenne pondérée TF-IDF des vecteurs Word2Vec (train et test)."""
-    tfidf = TfidfVectorizer(vocabulary=wv.index_to_key, token_pattern=r"\S+")
+    train_words = {w for t in train_texts for w in t.split()}
+    vocab = [w for w in wv.index_to_key if w in train_words]  # mots du train connus du Word2Vec
+    tfidf = TfidfVectorizer(vocabulary=vocab, token_pattern=r"\S+")
     T_train, T_test = tfidf.fit_transform(train_texts), tfidf.transform(test_texts)
-    E = wv[wv.index_to_key]  # une ligne par mot du vocabulaire
+    E = wv[vocab]  # une ligne par mot du vocabulaire
 
     def weighted_mean(T):
         sums = np.asarray(T.sum(axis=1)).ravel()
@@ -521,3 +523,371 @@ def word2vec_tfidf(train_texts, test_texts, wv):
         return (T @ E) / sums[:, None]
 
     return weighted_mean(T_train), weighted_mean(T_test)
+
+
+# ---------------------------------------------------------------------------
+# Word2Vec pré-entraîné (Google News)
+# ---------------------------------------------------------------------------
+
+# load_pretrained_word2vec : charge un Word2Vec pré-entraîné au format binaire, limité aux `limit` mots les plus fréquents (pour économiser la mémoire).
+def load_pretrained_word2vec(path, limit=300000):
+    """Charge les vecteurs pré-entraînés (KeyedVectors) des `limit` mots les plus fréquents."""
+    from gensim.models import KeyedVectors
+    return KeyedVectors.load_word2vec_format(path, binary=True, limit=limit)
+
+
+# load_full_pretrained_word2vec : charge les 3 millions de mots du modèle Google sans mettre ses 3,6 Go en RAM.
+# 1re fois : conversion du .gz en format gensim (vecteurs écrits sur le disque au fur et à mesure, quelques minutes).
+# Fois suivantes : ouverture en memory-mapping (mmap='r') : les vecteurs restent sur le disque et ne sont lus qu'à la demande.
+def load_full_pretrained_word2vec(gz_path, kv_path):
+    """Modèle Word2Vec binaire complet, converti une fois en `kv_path` puis ouvert en mmap."""
+    from gensim.models import KeyedVectors
+    if not os.path.exists(kv_path):
+        _convert_word2vec_bin(gz_path, kv_path)
+    return KeyedVectors.load(kv_path, mmap="r")
+
+
+def _convert_word2vec_bin(gz_path, kv_path):
+    """Lit un Word2Vec au format binaire (.gz) mot par mot et l'enregistre au format gensim."""
+    import gzip
+    from gensim.models import KeyedVectors
+    tmp_path = kv_path + ".tmp.npy"
+    with gzip.open(gz_path, "rb") as f:
+        n_words, dim = map(int, f.readline().split())
+        vectors = np.lib.format.open_memmap(tmp_path, mode="w+", dtype=np.float32, shape=(n_words, dim))
+        words, row_bytes = [], 4 * dim
+        for i in range(n_words):
+            word = bytearray()
+            while (ch := f.read(1)) != b" ":
+                if ch != b"\n":
+                    word += ch
+            words.append(word.decode("utf-8", errors="replace"))
+            vectors[i] = np.frombuffer(f.read(row_bytes), dtype=np.float32)
+    kv = KeyedVectors(dim, count=0)
+    kv.index_to_key = words
+    kv.key_to_index = {w: i for i, w in enumerate(words)}
+    kv.vectors = vectors
+    kv.save(kv_path)  # écrit kv_path et kv_path + '.vectors.npy'
+    del kv, vectors
+    os.remove(tmp_path)
+
+
+# load_or_build_corpus_word2vec : garde du modèle complet de Google (3 M de mots) uniquement les mots de notre corpus.
+# Le modèle complet ne tient pas en RAM ; or seuls les mots de nos avis servent à la vectorisation.
+# Google distingue les majuscules : si « toronto » est absent, on prend le vecteur de « Toronto » (ou « TORONTO »).
+# Construit une seule fois (process léger : lecture en mmap des seules lignes utiles), puis rechargé directement (quelques Mo).
+def load_or_build_corpus_word2vec(path, words, full_kv_path, gz_path):
+    """Vecteurs Google des seuls mots `words`, avec repli sur la forme en majuscule."""
+    from gensim.models import KeyedVectors
+    if os.path.exists(path):
+        return KeyedVectors.load(path)
+    full = load_full_pretrained_word2vec(gz_path, full_kv_path)
+    found = {}
+    for w in set(words):
+        for candidate in (w, w.capitalize(), w.upper()):
+            i = full.key_to_index.get(candidate)
+            if i is not None:
+                found[w] = i
+                break
+    keys = sorted(found, key=found.get)  # même ordre que le modèle de Google (mots fréquents d'abord)
+    small = KeyedVectors(full.vector_size, count=0)
+    small.add_vectors(keys, np.asarray(full.vectors[[found[w] for w in keys]]))
+    del full
+    small.save(path)
+    return small
+
+
+# vocabulary_coverage : part des mots du corpus (occurrences et mots distincts) qui ont un vecteur dans le modèle.
+def vocabulary_coverage(token_lists, wv):
+    """Couverture du vocabulaire du corpus par le modèle Word2Vec."""
+    counts = pd.Series([w for tokens in token_lists for w in tokens]).value_counts()
+    known = counts.index.isin(list(wv.key_to_index))
+    return {"mots distincts couverts (%)": round(100 * known.mean(), 1),
+            "occurrences couvertes (%)": round(100 * counts[known].sum() / counts.sum(), 1),
+            "mots fréquents absents": list(counts[~known].index[:15])}
+
+
+# odd_one_out : pour chaque liste de mots, trouve l'intrus (le mot le plus éloigné des autres), comme dans le notebook Word2Vec_creation.
+def odd_one_out(wv, word_lists):
+    """Intrus de chaque liste de mots selon le modèle."""
+    return pd.DataFrame({"mots": [", ".join(ws) for ws in word_lists],
+                         "intrus": [wv.doesnt_match(ws) for ws in word_lists]})
+
+
+# ---------------------------------------------------------------------------
+# Pipeline du meilleur traitement
+# ---------------------------------------------------------------------------
+
+import joblib
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import FunctionTransformer
+
+# clean_texts : prétraite une liste de textes bruts (utilisée comme première étape du pipeline).
+def clean_texts(texts):
+    """Prétraitement complet d'une liste de textes (stop words anglais sans les négations)."""
+    stop_words = get_stop_words()
+    return [preprocess_text(t, stop_words) for t in texts]
+
+
+# build_best_pipeline : enchaîne prétraitement -> TF-IDF + bigrammes -> sélection des k mots-clés -> réseau de neurones.
+def build_best_pipeline(k=2000, random_state=42):
+    """Pipeline de notre meilleure configuration (entrée : texte brut, sortie : note réelle)."""
+    return Pipeline([
+        ("pretraitement", FunctionTransformer(clean_texts)),
+        ("tfidf", get_tfidf_vectorizer(max_features=10000, ngram_range=(1, 2))),
+        ("mots_cles", SelectKBest(f_regression, k=k)),
+        ("modele", get_models(random_state)["Réseau de neurones"]),
+    ])
+
+
+# rounded_scores : évalue les notes arrondies (1 à 5) : % de notes exactes, % à une étoile près, MAE après arrondi.
+def rounded_scores(y_true, y_pred):
+    """Scores sur les prédictions arrondies en étoiles."""
+    stars = round_stars(y_pred)
+    gap = np.abs(np.asarray(y_true) - stars)
+    return {"note exacte (%)": round(100 * (gap == 0).mean(), 1),
+            "à 1 étoile près (%)": round(100 * (gap <= 1).mean(), 1),
+            "MAE après arrondi": round(gap.mean(), 3)}
+
+
+# predict_stars : prédit la note de nouveaux avis (valeur réelle + note arrondie en étoiles).
+def predict_stars(pipeline, texts):
+    """Tableau texte / prédiction / note en étoiles pour de nouveaux avis."""
+    pred = pipeline.predict(texts)
+    return pd.DataFrame({"avis": texts, "prédiction": pred.round(2), "étoiles": round_stars(pred)})
+
+
+# save_pipeline / load_pipeline : sauvegarde et recharge un pipeline entraîné (fichier joblib).
+def save_pipeline(pipeline, path):
+    """Sauvegarde le pipeline entraîné."""
+    joblib.dump(pipeline, path)
+
+
+def load_pipeline(path):
+    """Recharge un pipeline sauvegardé."""
+    return joblib.load(path)
+
+
+# ---------------------------------------------------------------------------
+# LSTM sur les vecteurs Word2Vec (notebook LSTM_w2v_Entraine)
+# ---------------------------------------------------------------------------
+
+import json
+
+# texts_to_padded_sequences : chaque avis (liste de mots) devient une suite d'indices Word2Vec de longueur fixe maxlen.
+# Mots hors vocabulaire ignorés ; padding (et troncature) au début avec l'indice len(vocabulaire), dont le vecteur est nul.
+def texts_to_padded_sequences(token_lists, wv, maxlen):
+    """Séquences d'indices Word2Vec, ramenées à maxlen tokens (on garde les derniers)."""
+    from keras.utils import pad_sequences
+    sequences = [[wv.key_to_index[w] for w in tokens if w in wv.key_to_index] for tokens in token_lists]
+    return pad_sequences(sequences, maxlen=maxlen, value=len(wv))
+
+
+# embedding_matrix : matrice (vocabulaire + 1, dimension) des vecteurs Word2Vec ; la dernière ligne (padding) reste à zéro.
+def embedding_matrix(wv):
+    """Vecteurs Word2Vec + une ligne de zéros pour le padding."""
+    matrix = np.zeros((len(wv) + 1, wv.vector_size))
+    matrix[:-1] = wv.vectors
+    return matrix
+
+
+# build_lstm_regressor : réseau Embedding (Word2Vec gelé) -> couche(s) récurrente(s) -> Dense(1) qui prédit la note.
+# architecture : 'lstm' (LSTM simple), 'bilstm' (LSTM bidirectionnel), 'stacked' (2 BiLSTM empilés).
+def build_lstm_regressor(embeddings, maxlen, architecture="lstm", units=100):
+    """Modèle Keras de régression de la note à partir des séquences de mots."""
+    from keras.models import Sequential
+    from keras.layers import Input, Embedding, LSTM, Bidirectional, Dense
+    model = Sequential()
+    model.add(Input(shape=(maxlen,)))
+    model.add(Embedding(embeddings.shape[0], embeddings.shape[1], weights=[embeddings], trainable=False))
+    if architecture == "lstm":
+        model.add(LSTM(units, dropout=0.2))
+    elif architecture == "bilstm":
+        model.add(Bidirectional(LSTM(units, recurrent_dropout=0.2), merge_mode="concat"))
+    elif architecture == "stacked":
+        model.add(Bidirectional(LSTM(units, recurrent_dropout=0.2, return_sequences=True), merge_mode="concat"))
+        model.add(Bidirectional(LSTM(units, recurrent_dropout=0.2), merge_mode="concat"))
+    else:
+        raise ValueError(architecture)
+    model.add(Dense(1))
+    model.compile(loss="mean_absolute_error", optimizer="adam", metrics=["mean_absolute_error"])
+    return model
+
+
+# load_or_train_keras : entraîne le réseau (arrêt anticipé sur la validation) puis le sauvegarde avec son historique.
+# Validation : validation_data si elle est fournie, sinon 10 % du train.
+# S'il a déjà été entraîné, il est rechargé directement (l'entraînement prend plusieurs minutes).
+def load_or_train_keras(model, X_train, y_train, path, epochs=10, batch_size=128, validation_data=None):
+    """Modèle entraîné et historique {métrique: valeurs par epoch}."""
+    from keras.models import load_model
+    from keras.callbacks import EarlyStopping
+    history_path = path + ".history.json"
+    if os.path.exists(path) and os.path.exists(history_path):
+        with open(history_path) as f:
+            return load_model(path), json.load(f)
+    early_stop = EarlyStopping(monitor="val_loss", patience=2, restore_best_weights=True)
+    validation = {"validation_data": validation_data} if validation_data is not None else {"validation_split": 0.1}
+    history = model.fit(X_train, np.asarray(y_train), epochs=epochs, batch_size=batch_size, verbose=2,
+                        callbacks=[early_stop], **validation)
+    history = {k: [float(v) for v in values] for k, values in history.history.items()}
+    model.save(path)
+    with open(history_path, "w") as f:
+        json.dump(history, f)
+    return model, history
+
+
+# plot_history : courbes d'une métrique (par défaut la perte, ici la MAE) sur le train et la validation au fil des epochs.
+def plot_history(history, title="", ax=None, metric="loss", ylabel="MAE"):
+    """Évolution d'une métrique (train / validation)."""
+    if ax is None:
+        _, ax = plt.subplots(figsize=(6, 4))
+    epochs = range(1, len(history[metric]) + 1)
+    ax.plot(epochs, history[metric], "b-", label="Train")
+    ax.plot(epochs, history["val_" + metric], "r--", label="Validation")
+    ax.set_title(title)
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel(ylabel)
+    ax.legend()
+    return ax
+
+
+# keras_mae : MAE sur le test, prédictions bornées entre 1 et 5 (comme evaluate_model, pour comparer avec la partie 1).
+def keras_mae(model, X_test, y_test):
+    """MAE du réseau sur le test."""
+    y_pred = np.clip(model.predict(X_test, verbose=0).ravel(), 1, 5)
+    return mean_absolute_error(y_test, y_pred)
+
+
+# lstm_features : sortie de la dernière couche récurrente = un vecteur par avis, utilisable par d'autres modèles ML.
+def lstm_features(model, X):
+    """Représentation des textes apprise par le LSTM (avant la couche de sortie)."""
+    from keras.models import Model
+    extractor = Model(inputs=model.inputs, outputs=model.layers[-2].output)
+    return extractor.predict(X, verbose=0)
+
+
+# ---------------------------------------------------------------------------
+# Partie 2 : prédiction multi-label sur les abstracts PubMed (LSTM)
+# ---------------------------------------------------------------------------
+
+from sklearn.metrics import f1_score, classification_report
+
+# get_multilabel_X_y : texte (une colonne) et matrice binaire des labels (une colonne par label, 1 = label présent).
+def get_multilabel_X_y(df, text_col, labels):
+    """Textes et matrice Y (n_textes, n_labels)."""
+    return df[text_col].fillna("").values, df[labels].values.astype("float32")
+
+
+# plot_label_distribution : proportion de textes portant chaque label, et nombre de labels par texte.
+def plot_label_distribution(Y, labels):
+    """Deux graphiques : fréquence de chaque label, nombre de labels par texte."""
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    pd.Series(Y.mean(axis=0), index=labels).sort_values().plot.barh(ax=axes[0], color="steelblue")
+    axes[0].set_title("Proportion de textes portant chaque label")
+    axes[0].set_xlabel("Proportion")
+    pd.Series(Y.sum(axis=1)).value_counts().sort_index().plot.bar(ax=axes[1], color="steelblue")
+    axes[1].set_title("Nombre de labels par texte")
+    axes[1].set_xlabel("Nombre de labels")
+    plt.tight_layout()
+    return fig
+
+
+# split_train_val_test : découpage aléatoire en train / validation / test (stratify impossible avec plusieurs labels par texte).
+def split_train_val_test(texts, Y, test_size=0.33, val_size=0.1, random_state=1):
+    """Renvoie X_train, X_val, X_test, y_train, y_val, y_test ; la validation est prise dans le train."""
+    X_train, X_test, y_train, y_test = train_test_split(texts, Y, test_size=test_size, shuffle=True, random_state=random_state)
+    X_train, X_val, y_train, y_val = train_test_split(X_train, y_train, test_size=val_size, shuffle=True, random_state=random_state)
+    return X_train, X_val, X_test, y_train, y_val, y_test
+
+
+# label_proportions : proportion de chaque label dans chaque base, pour vérifier que le découpage les conserve.
+def label_proportions(labels, **splits):
+    """Tableau base x label des proportions (ex. label_proportions(LABELS, train=y_train, test=y_test))."""
+    return pd.DataFrame({name: y.mean(axis=0) for name, y in splits.items()}, index=labels).round(3).T
+
+
+# simple_tokenize : prétraitement minimal (minuscules, sans ponctuation ni chiffres) avec gensim.simple_preprocess.
+def simple_tokenize(texts):
+    """Liste de listes de mots."""
+    from gensim.utils import simple_preprocess
+    return [simple_preprocess(t) for t in texts]
+
+
+# known_lengths : nombre de mots de chaque texte qui ont un vecteur Word2Vec (longueur réelle de la séquence).
+def known_lengths(token_lists, wv):
+    """Longueur de chaque texte en mots connus du Word2Vec."""
+    return pd.Series([sum(w in wv.key_to_index for w in tokens) for tokens in token_lists])
+
+
+# texts_to_masked_sequences : comme texts_to_padded_sequences, mais l'indice 0 est réservé au padding (mots décalés de +1).
+# Padding à la fin et troncature à la fin (on garde le début du texte) ; utilisé avec mask_zero=True dans l'Embedding.
+def texts_to_masked_sequences(token_lists, wv, maxlen):
+    """Séquences d'indices (0 = padding) de longueur maxlen."""
+    from keras.utils import pad_sequences
+    sequences = [[wv.key_to_index[w] + 1 for w in tokens if w in wv.key_to_index] for tokens in token_lists]
+    return pad_sequences(sequences, maxlen=maxlen, padding="post", truncating="post", value=0)
+
+
+# masked_embedding_matrix : matrice des vecteurs Word2Vec avec une ligne de zéros en première position (indice 0 = padding).
+def masked_embedding_matrix(wv):
+    """Ligne 0 = padding, ligne i + 1 = vecteur du mot i."""
+    matrix = np.zeros((len(wv) + 1, wv.vector_size))
+    matrix[1:] = wv.vectors
+    return matrix
+
+
+# build_multilabel_lstm : Embedding Word2Vec gelé (padding ignoré) -> BiLSTM -> Dropout -> Dense(n_labels, sigmoïde).
+# Une sigmoïde par label (probabilités indépendantes) et la binary cross-entropy : n_labels classifications binaires.
+def build_multilabel_lstm(embeddings, maxlen, n_labels, units=64, dropout=0.3):
+    """Modèle Keras multi-label compilé (perte binary cross-entropy, métrique AUC multi-label)."""
+    import tensorflow as tf
+    from keras.models import Sequential
+    from keras.layers import Input, Embedding, LSTM, Bidirectional, Dense, Dropout
+    model = Sequential()
+    model.add(Input(shape=(maxlen,)))
+    model.add(Embedding(embeddings.shape[0], embeddings.shape[1], weights=[embeddings],
+                        trainable=False, mask_zero=True))
+    model.add(Bidirectional(LSTM(units, dropout=0.2)))
+    model.add(Dropout(dropout))
+    model.add(Dense(n_labels, activation="sigmoid"))
+    model.compile(loss="binary_crossentropy", optimizer="adam",
+                  metrics=[tf.keras.metrics.AUC(multi_label=True, name="auc")])
+    return model
+
+
+# tune_thresholds : pour chaque label, le seuil de décision qui maximise son F1 sur la validation.
+def tune_thresholds(y_val, proba_val, grid=np.arange(0.05, 0.95, 0.01)):
+    """Un seuil par label (tableau de taille n_labels)."""
+    return np.array([grid[np.argmax([f1_score(y_val[:, j], proba_val[:, j] >= t, zero_division=0) for t in grid])]
+                     for j in range(y_val.shape[1])])
+
+
+# multilabel_f1 : Macro F1 (moyenne des F1 des labels, chaque label pèse autant) et Micro F1 (toutes les décisions ensemble).
+def multilabel_f1(y_true, y_pred):
+    """Macro F1 et Micro F1."""
+    return {"Macro F1": round(f1_score(y_true, y_pred, average="macro", zero_division=0), 4),
+            "Micro F1": round(f1_score(y_true, y_pred, average="micro", zero_division=0), 4)}
+
+
+# f1_per_label : tableau par label (fréquence, seuil, précision, rappel, F1 au seuil 0,5 et avec les seuils optimisés).
+def f1_per_label(y_true, y_pred_05, y_pred, thresholds, labels, label_names):
+    """Détail des scores par label, trié du F1 le plus faible au plus élevé."""
+    report = classification_report(y_true, y_pred, target_names=labels, zero_division=0, output_dict=True)
+    return pd.DataFrame({
+        "catégorie": [label_names[l] for l in labels],
+        "fréquence test": y_true.mean(axis=0),
+        "seuil": thresholds,
+        "précision": [report[l]["precision"] for l in labels],
+        "rappel": [report[l]["recall"] for l in labels],
+        "F1 (seuil 0.5)": f1_score(y_true, y_pred_05, average=None, zero_division=0),
+        "F1 (seuil optimisé)": [report[l]["f1-score"] for l in labels]}, index=labels).round(3).sort_values("F1 (seuil optimisé)")
+
+
+# plot_f1_per_label : F1 de chaque label sur le test, avec le seuil 0,5 et avec les seuils optimisés.
+def plot_f1_per_label(per_label):
+    """Barres horizontales des F1 par label."""
+    ax = per_label[["F1 (seuil 0.5)", "F1 (seuil optimisé)"]].plot.barh(figsize=(7, 5))
+    ax.set_title("F1 par label sur le test")
+    ax.set_xlabel("F1")
+    plt.tight_layout()
+    return ax

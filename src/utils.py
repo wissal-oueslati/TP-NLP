@@ -1,8 +1,29 @@
 """Mini-fonctions utilitaires pour le TP d'apprentissage supervisé sur données textuelles."""
 
+import json
+import os
+import re
+import time
+
+import joblib
+import matplotlib.pyplot as plt
+import nltk
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
+from nltk.corpus import stopwords, wordnet
+from nltk.stem import WordNetLemmatizer
+from sklearn.decomposition import PCA, TruncatedSVD
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+from sklearn.feature_selection import SelectKBest, f_regression, r_regression
+from sklearn.metrics import classification_report, f1_score, mean_absolute_error
+from sklearn.model_selection import train_test_split
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.neural_network import MLPRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import FunctionTransformer
+
+# gensim et keras/tensorflow (longs à charger) sont importés dans les fonctions qui les utilisent.
 
 
 # ---------------------------------------------------------------------------
@@ -139,17 +160,31 @@ def round_stars(y_pred, low=1, high=5):
 # Prétraitement du texte
 # ---------------------------------------------------------------------------
 
-import re
-import nltk
-from nltk.corpus import stopwords, wordnet
-from nltk.stem import WordNetLemmatizer
-
 # Mots de négation à garder : "not good" et "good" n'ont pas le même sens.
 NEGATIONS = {"no", "not", "nor", "never"}
+
+# Ressources NLTK utilisées par le prétraitement : {nom du paquet: chemin dans nltk_data}.
+NLTK_RESOURCES = {
+    "stopwords": "corpora/stopwords",
+    "wordnet": "corpora/wordnet.zip",
+    "punkt_tab": "tokenizers/punkt_tab",
+    "averaged_perceptron_tagger_eng": "taggers/averaged_perceptron_tagger_eng",
+}
+
+# ensure_nltk_resources : télécharge les ressources NLTK absentes de la machine (une seule fois).
+def ensure_nltk_resources(resources=NLTK_RESOURCES):
+    """Télécharge les ressources NLTK manquantes."""
+    for package, path in resources.items():
+        try:
+            nltk.data.find(path)
+        except LookupError:
+            nltk.download(package, quiet=True)
+
 
 # get_stop_words : liste des stop words anglais de NLTK, sans les négations.
 def get_stop_words(keep=NEGATIONS):
     """Stop words anglais NLTK privés des mots de négation."""
+    ensure_nltk_resources()
     return set(stopwords.words("english")) - set(keep)
 
 
@@ -227,7 +262,6 @@ def preprocess_corpus(texts, stop_words):
 # load_or_preprocess : prétraite le corpus une seule fois puis le sauvegarde en CSV (le calcul prend plusieurs minutes).
 def load_or_preprocess(df, text_col, path, stop_words, new_col="clean_text"):
     """Charge le corpus prétraité depuis path s'il existe, sinon le calcule et le sauvegarde."""
-    import os
     if os.path.exists(path):
         return pd.read_csv(path, keep_default_na=False)
     df = df.copy()
@@ -239,8 +273,6 @@ def load_or_preprocess(df, text_col, path, stop_words, new_col="clean_text"):
 # ---------------------------------------------------------------------------
 # Séparation apprentissage / test
 # ---------------------------------------------------------------------------
-
-from sklearn.model_selection import train_test_split
 
 # split_train_test : coupe le DataFrame en train (pour apprendre) et test (pour évaluer), en gardant les mêmes proportions de notes (stratify).
 def split_train_test(df, target, test_size=0.2, random_state=42):
@@ -260,12 +292,6 @@ def compare_distributions(df_train, df_test, target):
 # ---------------------------------------------------------------------------
 # Comparaison de modèles
 # ---------------------------------------------------------------------------
-
-import time
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.neural_network import MLPRegressor
-from sklearn.neighbors import KNeighborsRegressor
-from sklearn.metrics import mean_absolute_error
 
 # get_models : crée les 3 modèles de régression à comparer (forêt aléatoire, réseau de neurones à 2 couches cachées, KNN avec distance cosinus).
 def get_models(random_state=42):
@@ -309,8 +335,6 @@ def run_models(models, X_train, y_train, X_test, y_test):
 # Vectorisation : bag-of-words
 # ---------------------------------------------------------------------------
 
-from sklearn.feature_extraction.text import CountVectorizer
-
 # get_bow_vectorizer : crée un bag-of-words qui compte les mots de chaque texte (on garde les max_features mots les plus fréquents, présents dans au moins min_df textes).
 def get_bow_vectorizer(max_features=5000, min_df=5, ngram_range=(1, 1)):
     """Vectoriseur bag-of-words (comptage des mots)."""
@@ -335,8 +359,6 @@ def show_bow_example(vectorizer, text):
 # Vectorisation : TF-IDF
 # ---------------------------------------------------------------------------
 
-from sklearn.feature_extraction.text import TfidfVectorizer
-
 # get_tfidf_vectorizer : comme le bag-of-words, mais chaque mot est pondéré : fréquent dans l'avis (TF) et rare dans le corpus (IDF) = poids fort.
 def get_tfidf_vectorizer(max_features=5000, min_df=5, ngram_range=(1, 1)):
     """Vectoriseur TF-IDF."""
@@ -357,11 +379,21 @@ def compare_results(results_dict):
     return pd.DataFrame({name: res["mae"] for name, res in results_dict.items()})
 
 
+# save_results / load_results : enregistre et relit un tableau de MAE, pour comparer les résultats d'un notebook à l'autre.
+def save_results(table, path):
+    """Sauvegarde un tableau de résultats (CSV)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    table.round(4).to_csv(path)
+
+
+def load_results(path):
+    """Relit un tableau de résultats sauvegardé par save_results."""
+    return pd.read_csv(path, index_col=0)
+
+
 # ---------------------------------------------------------------------------
 # Sélection de mots-clés (sélection de variables)
 # ---------------------------------------------------------------------------
-
-from sklearn.feature_selection import SelectKBest, f_regression, r_regression
 
 # select_keywords : garde les k mots les plus corrélés à la note (test F de régression, appris sur le train, appliqué au test).
 def select_keywords(X_train, y_train, X_test, k):
@@ -403,8 +435,6 @@ def run_models_for_k(X_train, y_train, X_test, y_test, ks):
 # Réduction de dimension : SVD (LSA)
 # ---------------------------------------------------------------------------
 
-from sklearn.decomposition import TruncatedSVD
-
 # reduce_with_svd : résume les milliers de colonnes (mots) en n_components "concepts" (appris sur le train, appliqué au test).
 def reduce_with_svd(X_train, X_test, n_components=100, random_state=42):
     """TruncatedSVD : projection des documents dans l'espace des concepts."""
@@ -425,9 +455,6 @@ def print_top_words(model, feature_names, n_top_words, n_concepts=None):
 # ---------------------------------------------------------------------------
 # Word2Vec : apprentissage et évaluation du plongement lexical
 # ---------------------------------------------------------------------------
-
-import os
-from sklearn.decomposition import PCA
 
 # to_token_lists : transforme chaque texte nettoyé en liste de mots (format attendu par Word2Vec).
 def to_token_lists(texts):
@@ -615,12 +642,8 @@ def odd_one_out(wv, word_lists):
 
 
 # ---------------------------------------------------------------------------
-# Pipeline du meilleur traitement
+# Pipeline TF-IDF + mots-clés + réseau de neurones (meilleur traitement de la partie 1)
 # ---------------------------------------------------------------------------
-
-import joblib
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import FunctionTransformer
 
 # clean_texts : prétraite une liste de textes bruts (utilisée comme première étape du pipeline).
 def clean_texts(texts):
@@ -629,9 +652,9 @@ def clean_texts(texts):
     return [preprocess_text(t, stop_words) for t in texts]
 
 
-# build_best_pipeline : enchaîne prétraitement -> TF-IDF + bigrammes -> sélection des k mots-clés -> réseau de neurones.
-def build_best_pipeline(k=2000, random_state=42):
-    """Pipeline de notre meilleure configuration (entrée : texte brut, sortie : note réelle)."""
+# build_tfidf_keywords_mlp_pipeline : enchaîne prétraitement -> TF-IDF + bigrammes -> sélection des k mots-clés -> réseau de neurones.
+def build_tfidf_keywords_mlp_pipeline(k=2000, random_state=42):
+    """Pipeline TF-IDF + mots-clés + réseau de neurones (entrée : texte brut, sortie : note réelle)."""
     return Pipeline([
         ("pretraitement", FunctionTransformer(clean_texts)),
         ("tfidf", get_tfidf_vectorizer(max_features=10000, ngram_range=(1, 2))),
@@ -671,8 +694,6 @@ def load_pipeline(path):
 # ---------------------------------------------------------------------------
 # LSTM sur les vecteurs Word2Vec (notebook LSTM_w2v_Entraine)
 # ---------------------------------------------------------------------------
-
-import json
 
 # texts_to_padded_sequences : chaque avis (liste de mots) devient une suite d'indices Word2Vec de longueur fixe maxlen.
 # Mots hors vocabulaire ignorés ; padding (et troncature) au début avec l'indice len(vocabulaire), dont le vecteur est nul.
@@ -716,13 +737,15 @@ def build_lstm_regressor(embeddings, maxlen, architecture="lstm", units=100):
 
 # load_or_train_keras : entraîne le réseau (arrêt anticipé sur la validation) puis le sauvegarde avec son historique.
 # Validation : validation_data si elle est fournie, sinon 10 % du train.
-# S'il a déjà été entraîné, il est rechargé directement (l'entraînement prend plusieurs minutes).
+# S'il a déjà été entraîné, il est rechargé directement (l'entraînement prend plusieurs minutes) ; historique None s'il n'a pas été sauvegardé.
 def load_or_train_keras(model, X_train, y_train, path, epochs=10, batch_size=128, validation_data=None):
     """Modèle entraîné et historique {métrique: valeurs par epoch}."""
     from keras.models import load_model
     from keras.callbacks import EarlyStopping
     history_path = path + ".history.json"
-    if os.path.exists(path) and os.path.exists(history_path):
+    if os.path.exists(path):
+        if not os.path.exists(history_path):
+            return load_model(path), None
         with open(history_path) as f:
             return load_model(path), json.load(f)
     early_stop = EarlyStopping(monitor="val_loss", patience=2, restore_best_weights=True)
@@ -754,8 +777,47 @@ def plot_history(history, title="", ax=None, metric="loss", ylabel="MAE"):
 # keras_mae : MAE sur le test, prédictions bornées entre 1 et 5 (comme evaluate_model, pour comparer avec la partie 1).
 def keras_mae(model, X_test, y_test):
     """MAE du réseau sur le test."""
-    y_pred = np.clip(model.predict(X_test, verbose=0).ravel(), 1, 5)
-    return mean_absolute_error(y_test, y_pred)
+    return mean_absolute_error(y_test, predict_notes(model, X_test))
+
+
+# predict_notes : notes prédites par le réseau (valeurs réelles bornées entre 1 et 5).
+def predict_notes(model, X):
+    """Prédictions du réseau de régression, bornées entre 1 et 5."""
+    return np.clip(model.predict(X, verbose=0).ravel(), 1, 5)
+
+
+# validation_mae : MAE sur les 10 % du train gardés par Keras pour la validation (validation_split prend les derniers exemples).
+def validation_mae(model, X_train, y_train, validation_split=0.1):
+    """MAE de validation d'un réseau, pour choisir entre plusieurs réseaux sans regarder le test."""
+    start = int(len(X_train) * (1 - validation_split))
+    return keras_mae(model, X_train[start:], y_train[start:])
+
+
+# compare_predictions : tableau vraie note / note prédite / note arrondie / écart pour n avis tirés au hasard.
+def compare_predictions(texts, y_true, y_pred, n=10, max_chars=90, random_state=0):
+    """Compare quelques notes prédites aux notes réelles."""
+    table = pd.DataFrame({"avis": [t[:max_chars] for t in texts], "vraie note": np.asarray(y_true),
+                          "prédiction": np.round(y_pred, 2), "arrondi": round_stars(y_pred)})
+    table["écart"] = (table["prédiction"] - table["vraie note"]).abs().round(2)
+    return table.sample(n, random_state=random_state).sort_values("vraie note")
+
+
+# mae_by_star : MAE et prédiction moyenne pour chaque vraie note (montre quelles notes sont les plus difficiles à prédire).
+def mae_by_star(y_true, y_pred):
+    """MAE du modèle pour chaque valeur réelle de la note."""
+    table = pd.DataFrame({"note": np.asarray(y_true), "prédiction moyenne": y_pred})
+    table["MAE"] = (table["note"] - y_pred).abs()
+    return table.groupby("note").mean().round(3)
+
+
+# trace_shapes : forme des données à la sortie de chaque couche pour quelques avis (pour suivre le trajet avis -> vecteurs -> note).
+def trace_shapes(model, X):
+    """Tableau couche / forme de la sortie, pour le lot de séquences X."""
+    from keras.models import Model
+    rows = [("séquences d'indices (entrée)", X.shape)]
+    for layer in model.layers:
+        rows.append((layer.name, Model(model.inputs, layer.output).predict(X, verbose=0).shape))
+    return pd.DataFrame(rows, columns=["couche", "forme de la sortie"])
 
 
 # lstm_features : sortie de la dernière couche récurrente = un vecteur par avis, utilisable par d'autres modèles ML.
@@ -769,8 +831,6 @@ def lstm_features(model, X):
 # ---------------------------------------------------------------------------
 # Partie 2 : prédiction multi-label sur les abstracts PubMed (LSTM)
 # ---------------------------------------------------------------------------
-
-from sklearn.metrics import f1_score, classification_report
 
 # get_multilabel_X_y : texte (une colonne) et matrice binaire des labels (une colonne par label, 1 = label présent).
 def get_multilabel_X_y(df, text_col, labels):
@@ -867,6 +927,25 @@ def multilabel_f1(y_true, y_pred):
     """Macro F1 et Micro F1."""
     return {"Macro F1": round(f1_score(y_true, y_pred, average="macro", zero_division=0), 4),
             "Micro F1": round(f1_score(y_true, y_pred, average="micro", zero_division=0), 4)}
+
+
+# baseline_all_labels : modèle naïf qui attribue tous les labels à chaque texte (score à battre).
+def baseline_all_labels(y_true):
+    """Macro F1 et Micro F1 obtenus en prédisant toujours tous les labels."""
+    return multilabel_f1(y_true, np.ones_like(y_true))
+
+
+# show_multilabel_examples : labels réels et prédits pour les n premiers textes, avec les labels oubliés et ajoutés à tort.
+def show_multilabel_examples(texts, y_true, y_pred, labels, n=5, max_chars=80):
+    """Compare les ensembles de labels réels et prédits."""
+    names = np.asarray(labels)
+    decode = lambda row: " ".join(names[np.asarray(row, dtype=bool)])
+    y_true, y_pred = np.asarray(y_true[:n], dtype=bool), np.asarray(y_pred[:n], dtype=bool)
+    return pd.DataFrame({"abstract": [t[:max_chars] for t in texts[:n]],
+                         "labels réels": [decode(r) for r in y_true],
+                         "labels prédits": [decode(r) for r in y_pred],
+                         "oubliés": [decode(r) for r in y_true & ~y_pred],
+                         "en trop": [decode(r) for r in y_pred & ~y_true]})
 
 
 # f1_per_label : tableau par label (fréquence, seuil, précision, rappel, F1 au seuil 0,5 et avec les seuils optimisés).

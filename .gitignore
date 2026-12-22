@@ -1,1 +1,14 @@
+# Environnement Python
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Trop volumineux pour GitHub (> 100 Mo) : voir README, section « Données »
 data/PubMed-multi-label-dataset.csv
+models/word2vec-google-news-300.gz
+models/word2vec-google-news-300-full.kv*
+
+# Système
+.DS_Store
+Thumbs.db

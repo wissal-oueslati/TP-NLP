@@ -1,0 +1,4 @@
+modèle,notre W2V moyenne,notre W2V TF-IDF,Google moyenne,Google TF-IDF
+Réseau de neurones,0.5703,0.5896,0.5884,0.628
+KNN,0.7051,0.747,0.8321,0.8888
+Forêt aléatoire,0.7341,0.7609,0.8434,0.9

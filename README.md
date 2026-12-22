@@ -1,7 +1,5 @@
 # Atelier 1 : Traitement de données textuelles
 
-M2 Data Science, Machine Learning 2 (Université Claude Bernard Lyon 1). Sujet : [docs/sujet_atelier.pdf](docs/sujet_atelier.pdf).
-
 - **Partie 1** : prédire la note (1 à 5 étoiles) d'un avis Yelp à partir de son texte. Modélisation : **régression**, score : **MAE** (en étoiles, plus petit = meilleur).
 - **Partie 2** : prédire les catégories MeSH (14 labels, plusieurs par texte) d'un résumé PubMed avec un LSTM. Score : **F1 macro**.
 
